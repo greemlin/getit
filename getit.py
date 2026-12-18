@@ -412,6 +412,13 @@ def download_binary(item: dict) -> bool:
             last_err = line
     proc.wait()
     if proc.returncode == 0:
+        if not fpath or fpath == "NA":
+            # after_move.filepath can print NA — fall back to the newest file
+            try:
+                fpath = str(max(download_dir().glob("*"),
+                                key=lambda p: p.stat().st_mtime))
+            except (ValueError, OSError):
+                fpath = None
         update_item(item["id"], status=DONE, title=title,
                     file=fpath, error=None, progress=100)
         return True
@@ -578,7 +585,11 @@ async function add(e){e.preventDefault();const u=document.getElementById('u');
  const q=document.getElementById('qsel');
  await fetch('/api/add?url='+encodeURIComponent(u.value)+'&quality='+q.value,{method:'POST'});u.value='';poll();}
 async function act(id,a){await fetch('/api/'+a+'?id='+id,{method:'POST'});poll();}
-let RES=[],page=0;const PER=6;
+let RES=[],page=0,QIDS=new Set();const PER=6;
+function vid(u){const m=u.match(/[?&]v=([a-zA-Z0-9_-]+)/)
+ ||u.match(/youtu[.]be[/]([a-zA-Z0-9_-]+)/)
+ ||u.match(/[/]video[/]([a-zA-Z0-9_-]+)/);return m?m[1]:u;}
+function qsync(items){QIDS=new Set(items.map(it=>vid(it.url)));}
 async function dosearch(e){e.preventDefault();const s=document.getElementById('s');
  const r=await fetch('/api/search?q='+encodeURIComponent(s.value)+'&n=25');
  RES=await r.json();page=0;
@@ -587,7 +598,8 @@ async function dosearch(e){e.preventDefault();const s=document.getElementById('s
 function renderRes(){
  const f=(document.getElementById('filt').value||'').toLowerCase(),
        o=document.getElementById('ord').value;
- let v=RES.error?[]:RES.filter(x=>!f||(x.title||'').toLowerCase().includes(f)||(x.uploader||'').toLowerCase().includes(f));
+ let v=RES.error?[]:RES.filter(x=>!QIDS.has(vid(x.url)))
+ .filter(x=>!f||(x.title||'').toLowerCase().includes(f)||(x.uploader||'').toLowerCase().includes(f));
  if(o==='title')v.sort((a,b)=>(a.title||'').localeCompare(b.title||''));
  if(o==='uploader')v.sort((a,b)=>(a.uploader||'').localeCompare(b.uploader||''));
  if(o==='duration')v.sort((a,b)=>(a.duration||0)-(b.duration||0));
@@ -609,6 +621,8 @@ async function getnow(u){await fetch('/api/getnow?url='+u+'&quality='+document.g
 async function addurl(u){await fetch('/api/add?url='+u+'&quality='+document.getElementById('qsel').value,{method:'POST'});poll();}
 async function poll(){
  const r=await fetch('/api/queue'),items=await r.json(),q=document.getElementById('q');
+ qsync(items);
+ if(RES.length&&!RES.error&&document.getElementById('resctl').style.display!=='none')renderRes();
  q.innerHTML=items.map(it=>{const lbl=it.title||it.url;
   const btns=(it.status==='pending'||it.status==='failed')?`<button class="gt-btn gt-btn--sm" onclick="act(${it.id},'remove')">x</button>`:'';
   return `<div class="gt-card"><div class="row"><b class="${it.status}">${it.status}</b>
