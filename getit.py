@@ -285,6 +285,48 @@ QUALITY_FORMATS = {
 }
 
 
+def dailymotion_availability(video_id: str) -> dict:
+    import urllib.request
+    import urllib.error
+    url = "https://api.dailymotion.com/video/" + urllib.parse.quote(video_id, safe="")
+    try:
+        with urllib.request.urlopen(url + "?fields=id", timeout=10) as response:
+            json.load(response)
+        return {"available": True, "availability_message": ""}
+    except urllib.error.HTTPError as error:
+        if error.code in (403, 404, 410):
+            return {"available": False,
+                    "availability_message": "Video deleted, private, or unavailable on Dailymotion."}
+        return {"available": None, "availability_message": "Availability could not be checked."}
+    except (OSError, ValueError):
+        return {"available": None, "availability_message": "Availability could not be checked."}
+
+
+def platform_search(query: str, n: int = 25, source: str = "youtube") -> list[dict]:
+    import urllib.request
+    if source not in ("youtube", "dailymotion", "all"):
+        raise ValueError("Unsupported search source")
+    results = []
+    if source in ("dailymotion", "all"):
+        params = urllib.parse.urlencode({"search": query, "limit": min(n, 100),
+                                         "fields": "id,title,duration,owner.screenname,url"})
+        with urllib.request.urlopen("https://api.dailymotion.com/videos?" + params,
+                                    timeout=20) as response:
+            data = json.load(response)
+        from concurrent.futures import ThreadPoolExecutor
+        entries = data.get("list", [])
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            checks = list(pool.map(dailymotion_availability, (e["id"] for e in entries)))
+        results.extend({"title": e.get("title"), "url": e["url"],
+                        "duration": e.get("duration"),
+                        "uploader": e.get("owner.screenname"), "source": "Dailymotion",
+                        **check}
+                       for e, check in zip(entries, checks))
+    if source in ("youtube", "all"):
+        results.extend(dict(e, source="YouTube") for e in search(query, n))
+    return results
+
+
 def search(query: str, n: int = 10) -> list[dict]:
     """Search YouTube by title. Returns [{title,url,duration,uploader}]."""
     with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True,
@@ -437,16 +479,18 @@ def download_binary(item: dict) -> bool:
            "--ffmpeg-location", str(FFMPEG_DIR),
            "-o", outtmpl,
            "--merge-output-format", "mkv",
-           "--newline", "--no-warnings",
+           "--newline", "--no-warnings", "--progress",
+           "--progress-delta", "0.5",
            *([f"--js-runtimes", f"deno:{DENO_BIN}"] if DENO_BIN.exists() else []),
            "--progress-template",
-           "download:PROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes)s",
-           "--print", "FILEPATH %(after_move.filepath)s",
-           "--print", "TITLE %(title)s",
+           "download:PROGRESS %(progress.downloaded_bytes|0)s %(progress.total_bytes,progress.total_bytes_estimate|0)s %(progress.fragment_index|0)s %(progress.fragment_count|0)s",
+           "--ignore-config", "--no-simulate", "--encoding", "utf-8",
+           "--print", "after_move:FILEPATH %(filepath)s",
+           "--print", "before_dl:TITLE %(title)s",
            item["url"]]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True,
-                            errors="replace")
+                            encoding="utf-8", errors="replace")
     title = fpath = last_err = None
     for line in proc.stdout:
         line = line.strip()
@@ -454,8 +498,9 @@ def download_binary(item: dict) -> bool:
             parts = line.split()
             try:
                 done, total = float(parts[1]), float(parts[2])
-                if total > 0:
-                    update_item(item["id"], progress=round(100 * done / total, 1))
+                fragment, count = float(parts[3]), float(parts[4])
+                pct = 100 * fragment / count if count > 0 else 100 * done / total if total > 0 else 0
+                update_item(item["id"], progress=round(min(100, pct), 1))
             except (ValueError, IndexError):
                 pass
         elif line.startswith("FILEPATH "):
@@ -467,24 +512,29 @@ def download_binary(item: dict) -> bool:
         elif line.startswith("ERROR"):
             last_err = line
     proc.wait()
-    if proc.returncode == 0:
-        if not fpath or fpath == "NA":
-            # after_move.filepath can print NA — fall back to the newest file
-            try:
-                fpath = str(max(download_dir().glob("*"),
-                                key=lambda p: p.stat().st_mtime))
-            except (ValueError, OSError):
-                fpath = None
+    if proc.returncode == 0 and fpath and fpath != "NA" and Path(fpath).is_file():
         update_item(item["id"], status=DONE, title=title,
                     file=fpath, error=None, progress=100)
         return True
+    if proc.returncode == 0:
+        last_err = "Downloader did not produce a verified output file."
+    message = (last_err or "Download failed. Please try again.")[:200]
+    if "[dailymotion]" in message and "not found" in message.lower():
+        message = "Video deleted, private, or unavailable on Dailymotion. Choose another result."
     update_item(item["id"], status=FAILED,
-                error=(last_err or "download failed")[:200], progress=0)
+                error=message, progress=0)
     return False
 
 
 def download(item: dict, verbose: bool = True) -> bool:
     update_item(item["id"], status=DOWNLOADING)
+    host = urllib.parse.urlparse(item["url"]).hostname or ""
+    if host == "dailymotion.com" or host.endswith(".dailymotion.com"):
+        check = dailymotion_availability(video_key(item["url"]))
+        if check["available"] is False:
+            update_item(item["id"], status=FAILED, progress=0, file=None,
+                        error=check["availability_message"])
+            return False
     if YTDLP_BIN.exists():
         try:
             return download_binary(item)
@@ -584,6 +634,10 @@ border-radius:4px;margin-top:.5rem;overflow:hidden}
 box-shadow:var(--gt-glow-secondary);transition:width .4s}
 .done{color:var(--gt-volt)}.failed{color:var(--gt-primary)}
 .pending{color:var(--gt-muted)}.downloading{color:var(--gt-secondary)}
+.connection{display:inline-flex;align-items:center;gap:8px;font-weight:700;
+ border:1px solid currentColor;border-radius:999px;padding:3px 10px;font-size:13px}
+.connection::before{content:'';width:8px;height:8px;border-radius:50%;background:currentColor}
+.connection.done::before{box-shadow:0 0 8px currentColor}
 .gt-card{background:var(--gt-surface);border:1px solid var(--gt-border);
 border-radius:var(--gt-radius);padding:14px 16px;margin:.5rem 0;
 transition:border-color .2s,box-shadow .25s}
@@ -607,6 +661,7 @@ transition:border-color .15s,color .15s,box-shadow .2s,transform .15s}
 .gt-btn:hover{border-color:var(--gt-secondary);color:var(--gt-secondary);
 box-shadow:var(--gt-glow-secondary)}
 .gt-btn:active{transform:translateY(1px)}
+.gt-btn:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
 .gt-btn--primary{background:var(--gt-primary);border-color:var(--gt-primary);
 color:var(--gt-on-primary)}
 .gt-btn--primary:hover{color:var(--gt-on-primary);border-color:var(--gt-primary);
@@ -621,7 +676,11 @@ document.documentElement.dataset.theme==='dark'?'light':'dark'">toggle</button><
 <select class="gt-select" id="qsel"><option>best</option><option>2160p</option><option>1440p</option><option>1080p</option><option>720p</option><option>480p</option><option>audio</option></select>
 <button class="gt-btn gt-btn--primary">Add</button></form>
 <form class="row" onsubmit="dosearch(event)">
-<input class="gt-input" id="s" placeholder="Search YouTube by title..."><button class="gt-btn">Search</button></form>
+<input class="gt-input" id="s" placeholder="Search videos by title...">
+<select class="gt-select" id="source" aria-label="Search platform"><option value="youtube">YouTube</option><option value="dailymotion">Dailymotion</option><option value="all">All sources</option></select>
+<button class="gt-btn">Search</button></form>
+<div class="row"><label for="minduration">Minimum duration (minutes)</label>
+<input class="gt-input" id="minduration" type="number" min="0" step="any" placeholder="Any" oninput="page=0;renderRes()"></div>
 <div id="resctl" class="row" style="display:none">
 <input class="gt-input" id="filt" placeholder="filter title/uploader..." oninput="page=0;renderRes()">
 <select class="gt-select" id="ord" onchange="page=0;renderRes()">
@@ -635,12 +694,20 @@ document.documentElement.dataset.theme==='dark'?'light':'dark'">toggle</button><
 <input class="gt-input" id="dir" onchange="setdir()"></div>
 <div class="row">
 <button class="gt-btn gt-btn--sm" onclick="fetch('/api/clear-history',{method:'POST'}).then(poll)">Clear history</button></div>
-<div id="q"></div><small id="meta"></small> <small id="eng"></small>
+<div id="q"></div>
+<footer class="gt-card"><div class="row" role="status" aria-live="polite">
+<span id="connection" class="connection pending">Connecting</span>
+<small id="meta">Waiting for server</small></div>
+<small id="heartbeat">No successful update yet</small><br><small id="eng"></small></footer>
+<footer style="text-align:center;margin-top:1.5rem"><small>enabled by <strong style="color:var(--gt-secondary)">nk</strong></small></footer>
 <script>
-const _f=window.fetch;
-window.fetch=(...a)=>_f(...a).catch(e=>{
- document.getElementById('eng').textContent='server unreachable — restart getit.exe';
- throw e;});
+let polling=false,missedPolls=0,lastSeen=null;
+function connectionState(state,label){const el=document.getElementById('connection');
+ el.className='connection '+state;el.textContent=label;}
+function heartbeat(){document.getElementById('heartbeat').textContent=lastSeen
+ ?'Last response '+Math.floor((Date.now()-lastSeen)/1000)+'s ago · '+location.host
+ :'Waiting for first response · '+location.host;}
+setInterval(heartbeat,1000);
 async function setdir(){const d=document.getElementById('dir');
  await fetch('/api/config?download_dir='+encodeURIComponent(d.value),{method:'POST'});}
 fetch('/api/config').then(r=>r.json()).then(c=>{document.getElementById('dir').value=c.download_dir;
@@ -655,14 +722,18 @@ function vid(u){const m=u.match(/[?&]v=([a-zA-Z0-9_-]+)/)
  ||u.match(/[/]video[/]([a-zA-Z0-9_-]+)/);return m?m[1]:u;}
 function qsync(items){QIDS=new Set(items.map(it=>vid(it.url)));}
 async function dosearch(e){e.preventDefault();const s=document.getElementById('s');
- const r=await fetch('/api/search?q='+encodeURIComponent(s.value)+'&n=25');
+ const r=await fetch('/api/search?q='+encodeURIComponent(s.value)+'&n=25&source='+document.getElementById('source').value);
  RES=await r.json();page=0;
  document.getElementById('resctl').style.display=RES.error?'none':'flex';
  renderRes();}
+function durationMatches(seconds, minutes){
+ const minimum=Math.max(0,Number(minutes)||0)*60;
+ return minimum===0||(Number.isFinite(seconds)&&seconds>=minimum);}
 function renderRes(){
  const f=(document.getElementById('filt').value||'').toLowerCase(),
        o=document.getElementById('ord').value;
  let v=RES.error?[]:RES.filter(x=>!QIDS.has(vid(x.url)))
+ .filter(x=>durationMatches(x.duration,document.getElementById('minduration').value))
  .filter(x=>!f||(x.title||'').toLowerCase().includes(f)||(x.uploader||'').toLowerCase().includes(f));
  if(o==='title')v.sort((a,b)=>(a.title||'').localeCompare(b.title||''));
  if(o==='uploader')v.sort((a,b)=>(a.uploader||'').localeCompare(b.uploader||''));
@@ -674,8 +745,9 @@ function renderRes(){
   return `<div class="gt-card"><div class="row"><span class="grow">${x.title||''}
    <small>${x.uploader||''}${x.duration?' · '+Math.floor(x.duration/60)+':'+String(Math.floor(x.duration%60)).padStart(2,'0'):''}</small></span>
    <button class="gt-btn gt-btn--sm" onclick="info('${encodeURIComponent(x.url)}',${g})">info</button>
-   <button class="gt-btn gt-btn--sm" onclick="addurl('${encodeURIComponent(x.url)}')">+ queue</button>
-   <button class="gt-btn gt-btn--primary gt-btn--sm" onclick="getnow('${encodeURIComponent(x.url)}')">GETIT</button></div>
+   <button class="gt-btn gt-btn--sm" ${x.available===false?'disabled':''} onclick="addurl('${encodeURIComponent(x.url)}')">+ queue</button>
+   <button class="gt-btn gt-btn--primary gt-btn--sm" ${x.available===false?'disabled':''} onclick="getnow('${encodeURIComponent(x.url)}')">GETIT</button></div>
+   ${x.availability_message?`<small class="${x.available===false?'failed':'pending'}">${x.availability_message}</small>`:''}
    <div id="inf${g}"></div><small>${x.url}</small></div>`;}).join(''))||'';}
 async function info(u,i){const el=document.getElementById('inf'+i);el.innerHTML='<small>...</small>';
  const r=await fetch('/api/info?url='+u),v=await r.json();
@@ -684,17 +756,27 @@ async function info(u,i){const el=document.getElementById('inf'+i);el.innerHTML=
 async function getnow(u){await fetch('/api/getnow?url='+u+'&quality='+document.getElementById('qsel').value,{method:'POST'});poll();}
 async function addurl(u){await fetch('/api/add?url='+u+'&quality='+document.getElementById('qsel').value,{method:'POST'});poll();}
 async function poll(){
- const r=await fetch('/api/queue'),items=await r.json(),q=document.getElementById('q');
+ if(polling)return;polling=true;
+ try{
+ const r=await fetch('/api/queue',{signal:AbortSignal.timeout(4000),cache:'no-store'});
+ if(!r.ok)throw Error('Server returned '+r.status);
+ const items=await r.json(),q=document.getElementById('q');
+ if(!Array.isArray(items))throw Error('Invalid queue response');
+ missedPolls=0;lastSeen=Date.now();connectionState('done','Live');heartbeat();
  qsync(items);
  if(RES.length&&!RES.error&&document.getElementById('resctl').style.display!=='none')renderRes();
  q.innerHTML=items.map(it=>{const lbl=it.title||it.url;
   const btns=(it.status==='pending'||it.status==='failed')?`<button class="gt-btn gt-btn--sm" onclick="act(${it.id},'remove')">x</button>`:'';
   return `<div class="gt-card"><div class="row"><b class="${it.status}">${it.status}</b>
    <span class="grow">#${it.id} ${lbl}</span><small>${it.quality||'best'}</small>${btns}</div>
-   ${it.status==='downloading'?`<div class="bar"><i style="width:${it.progress||0}%"></i></div>`:''}
+   ${it.status==='downloading'?`<small>${Number(it.progress||0).toFixed(1)}% (current stream)</small><div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${it.progress||0}"><i style="width:${it.progress||0}%"></i></div>`:''}
    ${it.file?`<small>${it.file}</small><br>`:''}
    ${it.error?`<small>${it.error}</small>`:''}</div>`;}).join('')||'<p><small>Queue is empty.</small></p>';
- document.getElementById('meta').textContent=items.length+' item(s) - updated '+new Date().toLocaleTimeString();}
+ const count=s=>items.filter(it=>it.status===s).length;
+ document.getElementById('meta').textContent=count('downloading')+' downloading · '+count('pending')+' queued · '+count('done')+' completed · '+count('failed')+' failed';
+ }catch(e){missedPolls++;connectionState(missedPolls>=3?'failed':'pending',missedPolls>=3?'Offline':'Reconnecting');
+ document.getElementById('meta').textContent='Retrying automatically · displayed queue may be out of date';heartbeat();
+ }finally{polling=false;}}
 poll();setInterval(poll,1000);
 </script></body></html>""".replace("__LOGO__", LOGO_SVG).replace("__FAVICON__", FAVICON)
 
@@ -718,7 +800,7 @@ class Handler(BaseHTTPRequestHandler):
             q = qs.get("q", [""])[0]
             n = int(qs.get("n", ["25"])[0])
             try:
-                res = search(q, n) if q else []
+                res = platform_search(q, n, qs.get("source", ["youtube"])[0]) if q else []
                 self._send(json.dumps(res).encode(), "application/json")
             except Exception as e:
                 self._send(json.dumps({"error": str(e)}).encode(),
@@ -866,6 +948,11 @@ def serve(port: int | None) -> None:
     print(f"Dashboard: {url}\nDownloads: {download_dir()}\nCtrl+C to stop.")
     try:
         webbrowser.open(url)
+        if sys.platform == "win32" and getattr(sys, "frozen", False):
+            import ctypes
+            window = ctypes.windll.kernel32.GetConsoleWindow()
+            if window:
+                ctypes.windll.user32.ShowWindow(window, 6)
     except Exception:
         pass
     try:
