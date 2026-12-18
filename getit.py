@@ -243,11 +243,23 @@ def next_id(items: list[dict]) -> int:
     return max((it["id"] for it in items), default=0) + 1
 
 
+def video_key(url: str) -> str:
+    """Stable identity of a video URL across watch/youtu.be/shorts variants."""
+    import re
+    m = (re.search(r"[?&]v=([\w-]+)", url) or re.search(r"youtu\.be/([\w-]+)", url)
+         or re.search(r"/(?:shorts|video)/([\w-]+)", url))
+    return m.group(1) if m else url
+
+
 def enqueue(urls: list[str], quality: str = "best") -> list[int]:
     items = load_queue()
+    have = {video_key(it["url"]) for it in items}
     ids = []
     nid = next_id(items)
     for url in urls:
+        if video_key(url) in have:
+            continue  # already queued/downloaded — no duplicates
+        have.add(video_key(url))
         items.append({"id": nid, "url": url, "status": PENDING, "progress": 0,
                       "quality": quality,
                       "title": None, "file": None, "error": None})
@@ -634,8 +646,8 @@ async function setdir(){const d=document.getElementById('dir');
 fetch('/api/config').then(r=>r.json()).then(c=>{document.getElementById('dir').value=c.download_dir;
  document.getElementById('eng').textContent='v'+c.app+' · engine: '+c.engine+(c.ytdlp?' '+c.ytdlp:'');});
 async function add(e){e.preventDefault();const u=document.getElementById('u');
- const q=document.getElementById('qsel');
- await fetch('/api/add?url='+encodeURIComponent(u.value)+'&quality='+q.value,{method:'POST'});u.value='';poll();}
+ const q=document.getElementById('qsel'),v=u.value;u.value='';
+ await fetch('/api/add?url='+encodeURIComponent(v)+'&quality='+q.value,{method:'POST'});poll();}
 async function act(id,a){await fetch('/api/'+a+'?id='+id,{method:'POST'});poll();}
 let RES=[],page=0,QIDS=new Set();const PER=6;
 function vid(u){const m=u.match(/[?&]v=([a-zA-Z0-9_-]+)/)
