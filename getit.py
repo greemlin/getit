@@ -460,38 +460,114 @@ def run() -> None:
 
 # ------------------------------ web dashboard ------------------------------
 
-PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GETIT</title>
+LOGO_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 148" '
+            'role="img" aria-label="GETIT logo">'
+            '<path d="M100 30H20V110H100V72H62M204 30H124V110H204M124 70H180M228 30H308'
+            'M268 30V110M396 30H476M436 30V110" fill="none" stroke="#F3EFFF" '
+            'stroke-width="18" stroke-linecap="square"/>'
+            '<g fill="none" stroke-linecap="square">'
+            '<path d="M352 30V100M328 80L352 104L376 80" stroke="#FF2BD6" '
+            'stroke-width="18"/>'
+            '<path d="M326 128H378" stroke="#00E5FF" stroke-width="8"/></g></svg>')
+
+FAVICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' "
+           "viewBox='0 0 496 148'%3E%3Cpath d='M100 30H20V110H100V72H62M204 30H124"
+           "V110H204M124 70H180M228 30H308M268 30V110M396 30H476M436 30V110' "
+           "fill='none' stroke='%23F3EFFF' stroke-width='18' stroke-linecap='square'"
+           "/%3E%3Cg fill='none' stroke-linecap='square'%3E%3Cpath d='M352 30V100"
+           "M328 80L352 104L376 80' stroke='%23FF2BD6' stroke-width='18'/>"
+           "%3Cpath d='M326 128H378' stroke='%2300E5FF' stroke-width='8'/>"
+           "%3C/g%3E%3C/svg%3E")
+
+PAGE = """<!doctype html><html data-theme="dark"><head><meta charset="utf-8">
+<title>GETIT</title><link rel="icon" href="__FAVICON__">
 <style>
-body{font-family:system-ui;background:#0f1115;color:#e8e8e8;max-width:860px;margin:2rem auto;padding:0 1rem}
-h1{font-size:1.4rem}.card{background:#1a1d24;border-radius:10px;padding:.8rem 1rem;margin:.5rem 0}
-.row{display:flex;gap:.6rem;align-items:center}.grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bar{height:8px;background:#2a2e38;border-radius:4px;margin-top:.5rem;overflow:hidden}
-.bar>i{display:block;height:100%;background:#4f8ef7;transition:width .4s}
-.done{color:#5fd68b}.failed{color:#f7726b}.pending{color:#9aa}.downloading{color:#4f8ef7}
-input{flex:1;padding:.6rem;border-radius:8px;border:1px solid #333;background:#12141a;color:#eee}
-select{padding:.6rem;border-radius:8px;border:1px solid #333;background:#12141a;color:#eee}
-button{padding:.6rem 1rem;border:0;border-radius:8px;background:#4f8ef7;color:#fff;cursor:pointer}
-button.ghost{background:#2a2e38}small{color:#889}
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Chakra+Petch:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap');
+:root,[data-theme="dark"]{
+--gt-font-display:"Orbitron","Eurostile",system-ui,sans-serif;
+--gt-font-body:"Chakra Petch","Segoe UI",system-ui,sans-serif;
+--gt-font-mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+--gt-radius:12px;--gt-radius-sm:8px;--gt-bg:#07060B;--gt-surface:#0F0D17;
+--gt-surface-2:#1A1629;--gt-border:#2E2749;--gt-text:#F3EFFF;--gt-muted:#A8A2C4;
+--gt-primary:#FF2BD6;--gt-secondary:#00E5FF;--gt-volt:#C6FF3D;--gt-on-primary:#0A0612;
+--gt-glow-primary:0 0 0 1px rgba(255,43,214,.65),0 0 22px rgba(255,43,214,.55);
+--gt-glow-secondary:0 0 0 1px rgba(0,229,255,.6),0 0 20px rgba(0,229,255,.4);
+color-scheme:dark}
+[data-theme="light"]{--gt-bg:#F4F1EA;--gt-surface:#FFF;--gt-surface-2:#ECE7F3;
+--gt-border:#CFC7DF;--gt-text:#15111F;--gt-muted:#4A4460;--gt-primary:#C2008F;
+--gt-secondary:#00707F;--gt-volt:#3B6600;--gt-on-primary:#FFF;
+--gt-glow-primary:0 0 0 1px rgba(194,0,143,.5),0 6px 18px rgba(194,0,143,.28);
+--gt-glow-secondary:0 0 0 1px rgba(0,112,127,.55),0 6px 16px rgba(0,112,127,.22);
+color-scheme:light}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;background:var(--gt-bg);color:var(--gt-text);
+font-family:var(--gt-font-body);line-height:1.55;max-width:900px;
+margin-left:auto;margin-right:auto;padding:2rem 1rem;
+-webkit-font-smoothing:antialiased}
+::selection{background:var(--gt-primary);color:var(--gt-on-primary)}
+h1{font-family:var(--gt-font-display);font-size:1.1rem;font-weight:700;
+display:flex;align-items:center;gap:.9rem;letter-spacing:.05em}
+h1 svg{height:44px;width:auto}
+.row{display:flex;gap:.6rem;align-items:center;margin:.45rem 0}
+.grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+small{color:var(--gt-muted)}
+.bar{height:8px;background:var(--gt-surface-2);border:1px solid var(--gt-border);
+border-radius:4px;margin-top:.5rem;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--gt-secondary);
+box-shadow:var(--gt-glow-secondary);transition:width .4s}
+.done{color:var(--gt-volt)}.failed{color:var(--gt-primary)}
+.pending{color:var(--gt-muted)}.downloading{color:var(--gt-secondary)}
+.gt-card{background:var(--gt-surface);border:1px solid var(--gt-border);
+border-radius:var(--gt-radius);padding:14px 16px;margin:.5rem 0;
+transition:border-color .2s,box-shadow .25s}
+.gt-card:hover{border-color:var(--gt-secondary);box-shadow:var(--gt-glow-secondary)}
+.gt-input,.gt-select{font-family:var(--gt-font-mono);font-size:14px;
+color:var(--gt-text);background:var(--gt-surface-2);
+border:1px solid var(--gt-border);border-radius:var(--gt-radius-sm);
+padding:10px 12px;min-height:42px;min-width:0;transition:border-color .15s,box-shadow .2s}
+.gt-input{flex:1}
+.gt-input::placeholder{color:var(--gt-muted)}
+.gt-input:hover,.gt-select:hover{border-color:var(--gt-muted)}
+.gt-input:focus-visible,.gt-select:focus-visible{outline:none;
+border-color:var(--gt-secondary);box-shadow:var(--gt-glow-secondary)}
+.gt-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;
+font-family:var(--gt-font-display);font-weight:700;font-size:12px;
+letter-spacing:.12em;text-transform:uppercase;white-space:nowrap;
+padding:10px 16px;min-height:42px;border-radius:var(--gt-radius-sm);
+border:1px solid var(--gt-border);background:var(--gt-surface-2);
+color:var(--gt-text);cursor:pointer;
+transition:border-color .15s,color .15s,box-shadow .2s,transform .15s}
+.gt-btn:hover{border-color:var(--gt-secondary);color:var(--gt-secondary);
+box-shadow:var(--gt-glow-secondary)}
+.gt-btn:active{transform:translateY(1px)}
+.gt-btn--primary{background:var(--gt-primary);border-color:var(--gt-primary);
+color:var(--gt-on-primary)}
+.gt-btn--primary:hover{color:var(--gt-on-primary);border-color:var(--gt-primary);
+box-shadow:var(--gt-glow-primary)}
+.gt-btn--sm{min-height:34px;padding:7px 12px;font-size:11px}
 </style></head><body>
-<h1>GETIT &mdash; download queue</h1>
-<form class="row" onsubmit="add(event)"><input id="u" placeholder="Paste a YouTube URL..." autofocus>
-<select id="qsel"><option>best</option><option>2160p</option><option>1440p</option><option>1080p</option><option>720p</option><option>480p</option><option>audio</option></select>
-<button>Add</button></form>
-<form class="row" style="margin:.5rem 0" onsubmit="dosearch(event)">
-<input id="s" placeholder="Search YouTube by title..."><button>Search</button></form>
-<div id="resctl" class="row" style="margin:.4rem 0;display:none">
-<input id="filt" placeholder="filter title/uploader..." oninput="page=0;renderRes()">
-<select id="ord" onchange="page=0;renderRes()">
+<h1>__LOGO__ <span style="font-size:.8rem;color:var(--gt-muted)">download queue</span>
+<span class="grow"></span>
+<button class="gt-btn gt-btn--sm" onclick="document.documentElement.dataset.theme=
+document.documentElement.dataset.theme==='dark'?'light':'dark'">toggle</button></h1>
+<form class="row" onsubmit="add(event)"><input class="gt-input" id="u" placeholder="Paste a YouTube URL..." autofocus>
+<select class="gt-select" id="qsel"><option>best</option><option>2160p</option><option>1440p</option><option>1080p</option><option>720p</option><option>480p</option><option>audio</option></select>
+<button class="gt-btn gt-btn--primary">Add</button></form>
+<form class="row" onsubmit="dosearch(event)">
+<input class="gt-input" id="s" placeholder="Search YouTube by title..."><button class="gt-btn">Search</button></form>
+<div id="resctl" class="row" style="display:none">
+<input class="gt-input" id="filt" placeholder="filter title/uploader..." oninput="page=0;renderRes()">
+<select class="gt-select" id="ord" onchange="page=0;renderRes()">
 <option value="">order: relevance</option><option value="title">title</option>
 <option value="duration">duration</option><option value="uploader">uploader</option></select>
-<button class="ghost" onclick="page--;renderRes()">&lt;</button>
+<button class="gt-btn gt-btn--sm" onclick="page--;renderRes()">&lt;</button>
 <small id="pg"></small>
-<button class="ghost" onclick="page++;renderRes()">&gt;</button></div>
+<button class="gt-btn gt-btn--sm" onclick="page++;renderRes()">&gt;</button></div>
 <div id="res"></div>
-<div class="row" style="margin:.5rem 0"><small>Save to:</small>
-<input id="dir" onchange="setdir()"></div>
-<div class="row" style="margin:.5rem 0">
-<button class="ghost" onclick="fetch('/api/clear-history',{method:'POST'}).then(poll)">Clear history</button></div>
+<div class="row"><small>Save to:</small>
+<input class="gt-input" id="dir" onchange="setdir()"></div>
+<div class="row">
+<button class="gt-btn gt-btn--sm" onclick="fetch('/api/clear-history',{method:'POST'}).then(poll)">Clear history</button></div>
 <div id="q"></div><small id="meta"></small> <small id="eng"></small>
 <script>
 async function setdir(){const d=document.getElementById('dir');
@@ -519,11 +595,11 @@ function renderRes(){
  document.getElementById('pg').textContent=(page+1)+'/'+np+' ('+v.length+')';
  document.getElementById('res').innerHTML=(RES.error?`<small>${RES.error}</small>`:
   v.slice(page*PER,page*PER+PER).map((x,i)=>{const g=page*PER+i;
-  return `<div class="card"><div class="row"><span class="grow">${x.title||''}
+  return `<div class="gt-card"><div class="row"><span class="grow">${x.title||''}
    <small>${x.uploader||''}${x.duration?' · '+Math.floor(x.duration/60)+':'+String(Math.floor(x.duration%60)).padStart(2,'0'):''}</small></span>
-   <button class="ghost" onclick="info('${encodeURIComponent(x.url)}',${g})">info</button>
-   <button class="ghost" onclick="addurl('${encodeURIComponent(x.url)}')">+ queue</button>
-   <button onclick="getnow('${encodeURIComponent(x.url)}')">GETIT</button></div>
+   <button class="gt-btn gt-btn--sm" onclick="info('${encodeURIComponent(x.url)}',${g})">info</button>
+   <button class="gt-btn gt-btn--sm" onclick="addurl('${encodeURIComponent(x.url)}')">+ queue</button>
+   <button class="gt-btn gt-btn--primary gt-btn--sm" onclick="getnow('${encodeURIComponent(x.url)}')">GETIT</button></div>
    <div id="inf${g}"></div><small>${x.url}</small></div>`;}).join(''))||'';}
 async function info(u,i){const el=document.getElementById('inf'+i);el.innerHTML='<small>...</small>';
  const r=await fetch('/api/info?url='+u),v=await r.json();
@@ -534,15 +610,15 @@ async function addurl(u){await fetch('/api/add?url='+u+'&quality='+document.getE
 async function poll(){
  const r=await fetch('/api/queue'),items=await r.json(),q=document.getElementById('q');
  q.innerHTML=items.map(it=>{const lbl=it.title||it.url;
-  const btns=(it.status==='pending'||it.status==='failed')?`<button class="ghost" onclick="act(${it.id},'remove')">x</button>`:'';
-  return `<div class="card"><div class="row"><b class="${it.status}">${it.status}</b>
+  const btns=(it.status==='pending'||it.status==='failed')?`<button class="gt-btn gt-btn--sm" onclick="act(${it.id},'remove')">x</button>`:'';
+  return `<div class="gt-card"><div class="row"><b class="${it.status}">${it.status}</b>
    <span class="grow">#${it.id} ${lbl}</span><small>${it.quality||'best'}</small>${btns}</div>
    ${it.status==='downloading'?`<div class="bar"><i style="width:${it.progress||0}%"></i></div>`:''}
    ${it.file?`<small>${it.file}</small><br>`:''}
    ${it.error?`<small>${it.error}</small>`:''}</div>`;}).join('')||'<p><small>Queue is empty.</small></p>';
  document.getElementById('meta').textContent=items.length+' item(s) - updated '+new Date().toLocaleTimeString();}
 poll();setInterval(poll,1000);
-</script></body></html>"""
+</script></body></html>""".replace("__LOGO__", LOGO_SVG).replace("__FAVICON__", FAVICON)
 
 
 class Handler(BaseHTTPRequestHandler):
