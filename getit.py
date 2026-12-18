@@ -1,0 +1,770 @@
+"""GETIT - YouTube downloader with a persistent queue and live web dashboard.
+
+Runs on Windows, macOS and Linux (Python 3.10+).
+
+Usage:
+    getit.py serve [--port 8080]   Start web dashboard + download worker
+    getit.py add <url> [url ...]   Enqueue videos
+    getit.py run                   Download every pending item at highest quality
+    getit.py list                  Show the queue
+    getit.py remove <id>           Drop an item
+    getit.py retry                 Re-queue failed items
+    getit.py clear                 Empty the queue
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import shutil
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import imageio_ffmpeg
+import yt_dlp
+
+# when frozen (PyInstaller) keep state next to the exe, not in the temp unpack dir
+ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent)
+QUEUE_FILE = ROOT / "queue.json"
+CONFIG_FILE = ROOT / "config.json"
+
+
+def download_dir() -> Path:
+    """Current download folder; defaults to ./downloads, changeable anytime."""
+    if CONFIG_FILE.exists():
+        try:
+            d = json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("download_dir")
+            if d:
+                return Path(d)
+        except Exception:
+            pass
+    return ROOT / "downloads"
+
+
+def set_download_dir(path: str) -> Path:
+    cfg = {"download_dir": str(Path(path).expanduser().resolve())}
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    d = Path(cfg["download_dir"])
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+def ffmpeg_dir() -> Path:
+    """Return a dir containing an ffmpeg executable yt-dlp can find.
+
+    imageio-ffmpeg ships the binary under a versioned name, so we copy it
+    once into ./bin as 'ffmpeg' (or 'ffmpeg.exe' on Windows).
+    """
+    name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+    dst = ROOT / "bin" / name
+    if not dst.exists():
+        dst.parent.mkdir(exist_ok=True)
+        src = imageio_ffmpeg.get_ffmpeg_exe()
+        shutil.copy(src, dst)
+        dst.chmod(0o755)
+    return dst.parent
+
+
+FFMPEG_DIR = ffmpeg_dir()
+
+YTDLP_BIN = ROOT / "bin" / ("yt-dlp.exe" if sys.platform == "win32" else "yt-dlp")
+YTDLP_VER_FILE = ROOT / "bin" / "yt-dlp.version"
+YTDLP_RELEASE_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+YTDLP_ASSETS = {"win32": "yt-dlp.exe", "darwin": "yt-dlp_macos", "linux": "yt-dlp"}
+UPDATED_VERSION = {"tag": None}  # shown in logs/UI
+
+APP_VERSION = "1.0.0"
+APP_RELEASE_API = "https://api.github.com/repos/greemlin/getit/releases/latest"
+APP_ASSETS = {"win32": "getit-windows-x64.exe",
+              "darwin": "getit-macos-arm64", "linux": "getit-linux-x64"}
+
+
+def app_update_once() -> bool:
+    """Download a newer getit binary and swap it in. Returns True if restarting."""
+    if not getattr(sys, "frozen", False):
+        return False  # source checkout: update via git
+    import urllib.request
+    try:
+        rel = json.loads(urllib.request.urlopen(urllib.request.Request(
+            APP_RELEASE_API, headers={"User-Agent": "getit"}), timeout=10).read())
+        tag = rel["tag_name"].lstrip("v")
+        def ver(s): return tuple(int(x) for x in s.split("."))
+        if ver(tag) <= ver(APP_VERSION):
+            return False
+        url = next(a["browser_download_url"] for a in rel["assets"]
+                   if a["name"] == APP_ASSETS.get(sys.platform))
+        data = urllib.request.urlopen(urllib.request.Request(
+            url, headers={"User-Agent": "getit"}), timeout=300).read()
+        new = Path(sys.executable).with_suffix(".new")
+        if sys.platform != "win32":
+            new = Path(sys.executable).parent / "getit.new"
+        new.write_bytes(data)
+        new.chmod(0o755)
+        exe = Path(sys.executable)
+        if sys.platform == "win32":
+            script = exe.parent / "getit-update.bat"
+            script.write_text(
+                f'@echo off\nping 127.0.0.1 -n 3 >nul\n'
+                f'move /y "{new}" "{exe}"\nstart "" "{exe}" serve\n'
+                f'del "%~f0"\n')
+            subprocess.Popen(["cmd", "/c", str(script)],
+                             creationflags=getattr(subprocess,
+                                                   "CREATE_NO_WINDOW", 0))
+        else:
+            script = exe.parent / "getit-update.sh"
+            script.write_text(
+                f'#!/bin/sh\nsleep 2\nmv "{new}" "{exe}"\nchmod +x "{exe}"\n'
+                f'"{exe}" serve &\nrm "$0"\n')
+            script.chmod(0o755)
+            subprocess.Popen(["/bin/sh", str(script)])
+        print(f"[updater] getit {tag} downloaded; restarting...", flush=True)
+        return True
+    except Exception as e:
+        print(f"[updater] app update check failed: {e}", flush=True)
+        return False
+
+
+def app_updater(stop: threading.Event) -> None:
+    while not stop.is_set():
+        if app_update_once():
+            os._exit(0)  # swap script relaunches us
+        stop.wait(6 * 3600)
+
+
+def ytdlp_update_once() -> None:
+    """Download the latest yt-dlp standalone binary if ours is older."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(YTDLP_RELEASE_API,
+                                     headers={"User-Agent": "getit"})
+        rel = json.loads(urllib.request.urlopen(req, timeout=10).read())
+        tag = rel["tag_name"]
+        if YTDLP_VER_FILE.exists() and YTDLP_VER_FILE.read_text().strip() == tag \
+                and YTDLP_BIN.exists():
+            UPDATED_VERSION["tag"] = tag
+            return
+        asset = next(a["browser_download_url"] for a in rel["assets"]
+                     if a["name"] == YTDLP_ASSETS.get(sys.platform, "yt-dlp"))
+        data = urllib.request.urlopen(urllib.request.Request(
+            asset, headers={"User-Agent": "getit"}), timeout=120).read()
+        YTDLP_BIN.parent.mkdir(exist_ok=True)
+        tmp = YTDLP_BIN.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.chmod(0o755)
+        tmp.replace(YTDLP_BIN)
+        YTDLP_VER_FILE.write_text(tag)
+        UPDATED_VERSION["tag"] = tag
+        print(f"[updater] yt-dlp updated to {tag}", flush=True)
+    except Exception as e:
+        print(f"[updater] yt-dlp update check failed: {e}", flush=True)
+
+
+def ytdlp_updater(stop: threading.Event) -> None:
+    """Check for a newer yt-dlp every 6h."""
+    while not stop.is_set():
+        ytdlp_update_once()
+        stop.wait(6 * 3600)
+
+PENDING, DOWNLOADING, DONE, FAILED = "pending", "downloading", "done", "failed"
+_LOCK = threading.Lock()
+
+
+def load_queue() -> list[dict]:
+    with _LOCK:
+        if QUEUE_FILE.exists():
+            return json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
+        return []
+
+
+def save_queue(items: list[dict]) -> None:
+    with _LOCK:
+        QUEUE_FILE.write_text(json.dumps(items, indent=2), encoding="utf-8")
+
+
+def update_item(item_id: int, **fields) -> None:
+    items = load_queue()
+    for it in items:
+        if it["id"] == item_id:
+            it.update(fields)
+    save_queue(items)
+
+
+def next_id(items: list[dict]) -> int:
+    return max((it["id"] for it in items), default=0) + 1
+
+
+def enqueue(urls: list[str], quality: str = "best") -> list[int]:
+    items = load_queue()
+    ids = []
+    nid = next_id(items)
+    for url in urls:
+        items.append({"id": nid, "url": url, "status": PENDING, "progress": 0,
+                      "quality": quality,
+                      "title": None, "file": None, "error": None})
+        ids.append(nid)
+        nid += 1
+    save_queue(items)
+    return ids
+
+
+def add(urls: list[str], quality: str = "best") -> None:
+    for nid, url in zip(enqueue(urls, quality), urls):
+        print(f"  queued #{nid} [{quality}]: {url}")
+
+
+QUALITY_FORMATS = {
+    "best":  "bv*+ba/b",
+    "2160p": "bv*[height<=2160]+ba/b[height<=2160]",
+    "1440p": "bv*[height<=1440]+ba/b[height<=1440]",
+    "1080p": "bv*[height<=1080]+ba/b[height<=1080]",
+    "720p":  "bv*[height<=720]+ba/b[height<=720]",
+    "480p":  "bv*[height<=480]+ba/b[height<=480]",
+    "audio": "ba/b",
+}
+
+
+def search(query: str, n: int = 10) -> list[dict]:
+    """Search YouTube by title. Returns [{title,url,duration,uploader}]."""
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True,
+                           "extract_flat": True}) as ydl:
+        info = ydl.extract_info(f"ytsearch{n}:{query}", download=False)
+    out = []
+    for e in info.get("entries", []):
+        url = e.get("url") or ""
+        if e.get("id") and "watch?v=" not in url:
+            url = f"https://www.youtube.com/watch?v={e['id']}"
+        out.append({"title": e.get("title"), "url": url,
+                    "duration": e.get("duration"),
+                    "uploader": e.get("uploader")})
+    return out
+
+
+def cli_search(query: str) -> None:
+    for i, r in enumerate(search(query), 1):
+        dur = f"{int(r['duration']//60)}:{int(r['duration']%60):02d}" if r.get("duration") else "?"
+        print(f"{i:>2}. {r['title']}  [{dur}]  {r.get('uploader') or ''}")
+        print(f"    {r['url']}")
+
+
+def video_info(url: str) -> dict:
+    """Full info for one video: max resolution + approx size of best combo."""
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    fmts = info.get("formats", [])
+    videos = [f for f in fmts if f.get("vcodec") not in (None, "none")]
+    audios = [f for f in fmts if f.get("acodec") not in (None, "none")
+              and f.get("vcodec") in (None, "none")]
+    best_v = max(videos, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0),
+                 default={})
+    best_a = max(audios, key=lambda f: f.get("tbr") or 0, default={})
+
+    def sz(f):
+        return f.get("filesize") or f.get("filesize_approx") or 0
+
+    return {"title": info.get("title"), "duration": info.get("duration"),
+            "uploader": info.get("uploader"),
+            "max_res": f"{best_v.get('width')}x{best_v.get('height')}"
+                       if best_v.get("height") else "?",
+            "best_format": f"{best_v.get('format_id','')}+{best_a.get('format_id','')}",
+            "est_size": sz(best_v) + sz(best_a) or None}
+
+
+def format_for(quality: str) -> str:
+    """Map a quality name to a yt-dlp format selector.
+
+    'best', '1080p', 'audio', ... or a raw selector like '137+140' / '22'.
+    """
+    return QUALITY_FORMATS.get(quality.lower(), quality)
+
+
+def formats(url: str) -> None:
+    """List the formats a video offers."""
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    print(f"{info.get('title')}  ({info.get('duration_string', '?')})")
+    print(f"{'id':<8}{'ext':<7}{'resolution':<12}{'fps':<5}{'size':<12}note")
+    fmts = sorted(info.get("formats", []),
+                  key=lambda f: (f.get("height") or 0,
+                                 f.get("tbr") or 0), reverse=True)
+    for f in fmts:
+        size = f.get("filesize") or f.get("filesize_approx")
+        sz = f"{size/1e6:.0f}MB" if size else "?"
+        res = f.get("resolution") or (f"{f.get('width')}x{f.get('height')}"
+                                      if f.get("height") else "audio")
+        print(f"{f.get('format_id',''):<8}{f.get('ext',''):<7}{res:<12}"
+              f"{str(f.get('fps') or ''):<5}{sz:<12}{f.get('format_note','')}")
+
+
+def show() -> None:
+    items = load_queue()
+    if not items:
+        print("Queue is empty.")
+        return
+    for it in items:
+        label = it["title"] or it["url"]
+        extra = f"  -> {it['file']}" if it.get("file") else ""
+        err = f"  ({it['error']})" if it.get("error") else ""
+        print(f"  [{it['status']:<10}] #{it['id']:<3} {label}{extra}{err}")
+
+
+def remove(item_id: int) -> None:
+    save_queue([it for it in load_queue() if it["id"] != item_id])
+    print(f"Removed #{item_id}.")
+
+
+def clear() -> None:
+    save_queue([])
+    print("Queue cleared.")
+
+
+def clear_history() -> None:
+    items = load_queue()
+    keep = [it for it in items if it["status"] not in (DONE, FAILED)]
+    save_queue(keep)
+    print(f"Cleared {len(items) - len(keep)} finished/failed item(s).")
+
+
+def retry() -> None:
+    items = load_queue()
+    n = 0
+    for it in items:
+        if it["status"] == FAILED:
+            it.update(status=PENDING, error=None, progress=0)
+            n += 1
+    save_queue(items)
+    print(f"Re-queued {n} item(s).")
+
+
+def ytdlp_opts(item: dict, verbose: bool) -> dict:
+    last_save = [0.0]
+
+    def progress(d):
+        if d["status"] == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            done = d.get("downloaded_bytes", 0)
+            pct = round(100 * done / total, 1) if total else 0
+            if verbose:
+                print(f"\r    {d.get('_percent_str', '??').strip()} @ "
+                      f"{d.get('_speed_str', '').strip()}   ", end="", flush=True)
+            now = time.time()
+            if now - last_save[0] > 0.5:
+                last_save[0] = now
+                update_item(item["id"], progress=pct)
+        elif d["status"] == "finished":
+            if verbose:
+                print("\n    merging video+audio...")
+            update_item(item["id"], progress=100)
+
+    return {
+        "format": format_for(item.get("quality") or "best"),
+        "merge_output_format": "mkv",
+        "outtmpl": str(download_dir() / "%(title)s.%(ext)s"),
+        "ffmpeg_location": str(FFMPEG_DIR),
+        "progress_hooks": [progress],
+        "retries": 3,
+        "quiet": True,
+        "no_warnings": True,
+    }
+
+
+def download_binary(item: dict) -> bool:
+    """Download via the self-updated yt-dlp binary."""
+    outtmpl = str(download_dir() / "%(title)s.%(ext)s")
+    cmd = [str(YTDLP_BIN),
+           "-f", format_for(item.get("quality") or "best"),
+           "--ffmpeg-location", str(FFMPEG_DIR),
+           "-o", outtmpl,
+           "--merge-output-format", "mkv",
+           "--newline", "--no-warnings",
+           "--progress-template",
+           "download:PROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes)s",
+           "--print", "FILEPATH %(after_move.filepath)s",
+           "--print", "TITLE %(title)s",
+           item["url"]]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace")
+    title = fpath = last_err = None
+    for line in proc.stdout:
+        line = line.strip()
+        if line.startswith("PROGRESS "):
+            parts = line.split()
+            try:
+                done, total = float(parts[1]), float(parts[2])
+                if total > 0:
+                    update_item(item["id"], progress=round(100 * done / total, 1))
+            except (ValueError, IndexError):
+                pass
+        elif line.startswith("FILEPATH "):
+            fpath = line[9:]
+        elif line.startswith("TITLE "):
+            title = line[6:]
+        elif line.startswith("ERROR"):
+            last_err = line
+    proc.wait()
+    if proc.returncode == 0:
+        update_item(item["id"], status=DONE, title=title,
+                    file=fpath, error=None, progress=100)
+        return True
+    update_item(item["id"], status=FAILED,
+                error=(last_err or "download failed")[:200], progress=0)
+    return False
+
+
+def download(item: dict, verbose: bool = True) -> bool:
+    update_item(item["id"], status=DOWNLOADING)
+    if YTDLP_BIN.exists():
+        try:
+            return download_binary(item)
+        except OSError:
+            pass  # binary missing/corrupt -> embedded library below
+    try:
+        with yt_dlp.YoutubeDL(ytdlp_opts(item, verbose)) as ydl:
+            info = ydl.extract_info(item["url"], download=True)
+            out = str(Path(ydl.prepare_filename(info)).with_suffix(".mkv"))
+        update_item(item["id"], status=DONE, title=info.get("title"),
+                    file=out, error=None, progress=100)
+        return True
+    except Exception as e:
+        update_item(item["id"], status=FAILED,
+                    error=str(e).splitlines()[0][:200], progress=0)
+        return False
+
+
+def run() -> None:
+    todo = [it for it in load_queue() if it["status"] in (PENDING, DOWNLOADING)]
+    if not todo:
+        print("Nothing to download.")
+        return
+    download_dir().mkdir(parents=True, exist_ok=True)
+    ok = 0
+    for it in todo:
+        print(f"#{it['id']}  {it['url']}")
+        if download(it):
+            ok += 1
+            print(f"    done: {load_queue() and it['id']}")
+        else:
+            print(f"    FAILED")
+        time.sleep(0.5)
+    print(f"\nFinished: {ok}/{len(todo)} succeeded. Files in {download_dir()}")
+
+
+# ------------------------------ web dashboard ------------------------------
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GETIT</title>
+<style>
+body{font-family:system-ui;background:#0f1115;color:#e8e8e8;max-width:860px;margin:2rem auto;padding:0 1rem}
+h1{font-size:1.4rem}.card{background:#1a1d24;border-radius:10px;padding:.8rem 1rem;margin:.5rem 0}
+.row{display:flex;gap:.6rem;align-items:center}.grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar{height:8px;background:#2a2e38;border-radius:4px;margin-top:.5rem;overflow:hidden}
+.bar>i{display:block;height:100%;background:#4f8ef7;transition:width .4s}
+.done{color:#5fd68b}.failed{color:#f7726b}.pending{color:#9aa}.downloading{color:#4f8ef7}
+input{flex:1;padding:.6rem;border-radius:8px;border:1px solid #333;background:#12141a;color:#eee}
+select{padding:.6rem;border-radius:8px;border:1px solid #333;background:#12141a;color:#eee}
+button{padding:.6rem 1rem;border:0;border-radius:8px;background:#4f8ef7;color:#fff;cursor:pointer}
+button.ghost{background:#2a2e38}small{color:#889}
+</style></head><body>
+<h1>GETIT &mdash; download queue</h1>
+<form class="row" onsubmit="add(event)"><input id="u" placeholder="Paste a YouTube URL..." autofocus>
+<select id="qsel"><option>best</option><option>2160p</option><option>1440p</option><option>1080p</option><option>720p</option><option>480p</option><option>audio</option></select>
+<button>Add</button></form>
+<form class="row" style="margin:.5rem 0" onsubmit="dosearch(event)">
+<input id="s" placeholder="Search YouTube by title..."><button>Search</button></form>
+<div id="resctl" class="row" style="margin:.4rem 0;display:none">
+<input id="filt" placeholder="filter title/uploader..." oninput="page=0;renderRes()">
+<select id="ord" onchange="page=0;renderRes()">
+<option value="">order: relevance</option><option value="title">title</option>
+<option value="duration">duration</option><option value="uploader">uploader</option></select>
+<button class="ghost" onclick="page--;renderRes()">&lt;</button>
+<small id="pg"></small>
+<button class="ghost" onclick="page++;renderRes()">&gt;</button></div>
+<div id="res"></div>
+<div class="row" style="margin:.5rem 0"><small>Save to:</small>
+<input id="dir" onchange="setdir()"></div>
+<div class="row" style="margin:.5rem 0">
+<button class="ghost" onclick="fetch('/api/clear-history',{method:'POST'}).then(poll)">Clear history</button></div>
+<div id="q"></div><small id="meta"></small> <small id="eng"></small>
+<script>
+async function setdir(){const d=document.getElementById('dir');
+ await fetch('/api/config?download_dir='+encodeURIComponent(d.value),{method:'POST'});}
+fetch('/api/config').then(r=>r.json()).then(c=>{document.getElementById('dir').value=c.download_dir;
+ document.getElementById('eng').textContent='v'+c.app+' · engine: '+c.engine+(c.ytdlp?' '+c.ytdlp:'');});
+async function add(e){e.preventDefault();const u=document.getElementById('u');
+ const q=document.getElementById('qsel');
+ await fetch('/api/add?url='+encodeURIComponent(u.value)+'&quality='+q.value,{method:'POST'});u.value='';poll();}
+async function act(id,a){await fetch('/api/'+a+'?id='+id,{method:'POST'});poll();}
+let RES=[],page=0;const PER=6;
+async function dosearch(e){e.preventDefault();const s=document.getElementById('s');
+ const r=await fetch('/api/search?q='+encodeURIComponent(s.value)+'&n=25');
+ RES=await r.json();page=0;
+ document.getElementById('resctl').style.display=RES.error?'none':'flex';
+ renderRes();}
+function renderRes(){
+ const f=(document.getElementById('filt').value||'').toLowerCase(),
+       o=document.getElementById('ord').value;
+ let v=RES.error?[]:RES.filter(x=>!f||(x.title||'').toLowerCase().includes(f)||(x.uploader||'').toLowerCase().includes(f));
+ if(o==='title')v.sort((a,b)=>(a.title||'').localeCompare(b.title||''));
+ if(o==='uploader')v.sort((a,b)=>(a.uploader||'').localeCompare(b.uploader||''));
+ if(o==='duration')v.sort((a,b)=>(a.duration||0)-(b.duration||0));
+ const np=Math.max(1,Math.ceil(v.length/PER));page=Math.min(Math.max(0,page),np-1);
+ document.getElementById('pg').textContent=(page+1)+'/'+np+' ('+v.length+')';
+ document.getElementById('res').innerHTML=(RES.error?`<small>${RES.error}</small>`:
+  v.slice(page*PER,page*PER+PER).map((x,i)=>{const g=page*PER+i;
+  return `<div class="card"><div class="row"><span class="grow">${x.title||''}
+   <small>${x.uploader||''}${x.duration?' · '+Math.floor(x.duration/60)+':'+String(Math.floor(x.duration%60)).padStart(2,'0'):''}</small></span>
+   <button class="ghost" onclick="info('${encodeURIComponent(x.url)}',${g})">info</button>
+   <button class="ghost" onclick="addurl('${encodeURIComponent(x.url)}')">+ queue</button>
+   <button onclick="getnow('${encodeURIComponent(x.url)}')">GETIT</button></div>
+   <div id="inf${g}"></div><small>${x.url}</small></div>`;}).join(''))||'';}
+async function info(u,i){const el=document.getElementById('inf'+i);el.innerHTML='<small>...</small>';
+ const r=await fetch('/api/info?url='+u),v=await r.json();
+ el.innerHTML=v.error?`<small>${v.error}</small>`:
+  `<small>max ${v.max_res} | ~${v.est_size?(v.est_size/1e6).toFixed(0)+'MB':'?'} | ${v.duration?Math.floor(v.duration/60)+':'+String(Math.floor(v.duration%60)).padStart(2,'0'):'?'} | best: ${v.best_format}</small>`;}
+async function getnow(u){await fetch('/api/getnow?url='+u+'&quality='+document.getElementById('qsel').value,{method:'POST'});poll();}
+async function addurl(u){await fetch('/api/add?url='+u+'&quality='+document.getElementById('qsel').value,{method:'POST'});poll();}
+async function poll(){
+ const r=await fetch('/api/queue'),items=await r.json(),q=document.getElementById('q');
+ q.innerHTML=items.map(it=>{const lbl=it.title||it.url;
+  const btns=(it.status==='pending'||it.status==='failed')?`<button class="ghost" onclick="act(${it.id},'remove')">x</button>`:'';
+  return `<div class="card"><div class="row"><b class="${it.status}">${it.status}</b>
+   <span class="grow">#${it.id} ${lbl}</span><small>${it.quality||'best'}</small>${btns}</div>
+   ${it.status==='downloading'?`<div class="bar"><i style="width:${it.progress||0}%"></i></div>`:''}
+   ${it.file?`<small>${it.file}</small><br>`:''}
+   ${it.error?`<small>${it.error}</small>`:''}</div>`;}).join('')||'<p><small>Queue is empty.</small></p>';
+ document.getElementById('meta').textContent=items.length+' item(s) - updated '+new Date().toLocaleTimeString();}
+poll();setInterval(poll,1000);
+</script></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, body: bytes, ctype="text/html", code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):  # keep console clean
+        pass
+
+    def do_GET(self):
+        if self.path.startswith("/api/queue"):
+            self._send(json.dumps(load_queue()).encode(), "application/json")
+        elif self.path.startswith("/api/search"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            q = qs.get("q", [""])[0]
+            n = int(qs.get("n", ["25"])[0])
+            try:
+                res = search(q, n) if q else []
+                self._send(json.dumps(res).encode(), "application/json")
+            except Exception as e:
+                self._send(json.dumps({"error": str(e)}).encode(),
+                           "application/json")
+        elif self.path.startswith("/api/info"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                self._send(json.dumps(video_info(qs["url"][0])).encode(),
+                           "application/json")
+            except Exception as e:
+                self._send(json.dumps({"error": str(e).splitlines()[0][:200]}).encode(),
+                           "application/json")
+        elif self.path.startswith("/api/config"):
+            self._send(json.dumps({"download_dir": str(download_dir()),
+                                   "ytdlp": UPDATED_VERSION["tag"],
+                                   "engine": "auto-updated" if YTDLP_BIN.exists()
+                                             else "embedded",
+                                   "app": APP_VERSION}).encode(),
+                       "application/json")
+        else:
+            self._send(PAGE.encode())
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(u.query)
+        if u.path == "/api/add" and qs.get("url"):
+            enqueue([qs["url"][0]], qs.get("quality", ["best"])[0])
+        elif u.path == "/api/remove" and qs.get("id"):
+            i = int(qs["id"][0])
+            save_queue([it for it in load_queue() if it["id"] != i])
+        elif u.path == "/api/config" and qs.get("download_dir"):
+            set_download_dir(qs["download_dir"][0])
+        elif u.path == "/api/clear-history":
+            save_queue([it for it in load_queue()
+                        if it["status"] not in (DONE, FAILED)])
+        elif u.path == "/api/getnow" and qs.get("url"):
+            q = qs.get("quality", ["best"])[0]
+            iid = enqueue([qs["url"][0]], q)[0]
+            update_item(iid, status=DOWNLOADING)
+            threading.Thread(target=download,
+                             args=({"id": iid, "url": qs["url"][0],
+                                    "quality": q},),
+                             kwargs={"verbose": False}, daemon=True).start()
+        elif u.path == "/api/retry" and qs.get("id"):
+            update_item(int(qs["id"][0]), status=PENDING, error=None, progress=0)
+        self._send(b'{"ok":true}', "application/json")
+
+
+def worker(stop: threading.Event):
+    while not stop.is_set():
+        item = next((it for it in load_queue() if it["status"] == PENDING), None)
+        if item is None:
+            stop.wait(2.0)
+            continue
+        ok = download(item, verbose=False)
+        print(f"[worker] #{item['id']} {'done' if ok else 'failed'}: {item['url']}",
+              flush=True)
+
+
+def install() -> None:
+    """Create a desktop shortcut / app entry that launches the dashboard."""
+    frozen = getattr(sys, "frozen", False)
+    exe = Path(sys.executable).resolve()
+    target = str(exe) if frozen else f'"{exe}" "{Path(__file__).resolve()}"'
+    args = "" if frozen else " serve"
+
+    if sys.platform == "win32":
+        import subprocess
+        def make_lnk(lnk: Path):
+            if frozen:
+                tp, ta = str(exe), "serve"
+            else:
+                tp, ta = str(exe), f'"{Path(__file__).resolve()}" serve'
+            ps = ("$w=New-Object -ComObject WScript.Shell;"
+                  f"$s=$w.CreateShortcut('{lnk}');$s.TargetPath='{tp}';"
+                  f"$s.Arguments='{ta}';$s.WorkingDirectory='{ROOT}';$s.Save()")
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
+        lnk = Path.home() / "Desktop" / "GETIT.lnk"
+        start = Path.home() / ("AppData/Roaming/Microsoft/Windows/Start Menu/"
+                               "Programs/Startup/GETIT.lnk")
+        make_lnk(lnk); make_lnk(start)
+        print(f"Shortcuts created:\n  {lnk}\n  {start} (auto-start)")
+    elif sys.platform == "darwin":
+        app = Path.home() / "Applications" / "GETIT.command"
+        app.parent.mkdir(exist_ok=True)
+        app.write_text(f"#!/bin/bash\n{target} serve\n", encoding="utf-8")
+        app.chmod(0o755)
+        print(f"Launcher created: {app}  (double-click it, or drag to Dock)")
+    else:  # linux
+        desk = Path.home() / ".local/share/applications/getit.desktop"
+        desk.parent.mkdir(parents=True, exist_ok=True)
+        desk.write_text(
+            "[Desktop Entry]\nType=Application\nName=GETIT\n"
+            f"Exec={target}{args}\nPath={ROOT}\nTerminal=false\n"
+            "Categories=Network;\n", encoding="utf-8")
+        desk.chmod(0o755)
+        print(f"Launcher created: {desk}  (find 'GETIT' in your app menu)")
+
+
+def port_free(port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if sys.platform == "win32":
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        s.bind(("0.0.0.0", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def ask_port(default: int = 8080) -> int:
+    while True:
+        raw = input(f"Port for the dashboard [{default}]: ").strip()
+        if not raw:
+            port = default
+        elif not raw.isdigit() or not (1 <= int(raw) <= 65535):
+            print("  not a valid port number (1-65535)")
+            continue
+        else:
+            port = int(raw)
+        if port_free(port):
+            return port
+        print(f"  port {port} is already in use")
+
+
+def serve(port: int | None) -> None:
+    if port is None:
+        port = ask_port()
+    elif not port_free(port):
+        print(f"Port {port} is in use.")
+        port = ask_port()
+    download_dir().mkdir(parents=True, exist_ok=True)
+    # anything left mid-flight by a previous run goes back to pending
+    for it in load_queue():
+        if it["status"] == DOWNLOADING:
+            update_item(it["id"], status=PENDING, progress=0)
+    stop = threading.Event()
+    t = threading.Thread(target=worker, args=(stop,), daemon=True)
+    t.start()
+    threading.Thread(target=ytdlp_updater, args=(stop,), daemon=True).start()
+    threading.Thread(target=app_updater, args=(stop,), daemon=True).start()
+    url = f"http://localhost:{port}"
+    print(f"Dashboard: {url}\nDownloads: {download_dir()}\nCtrl+C to stop.")
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    try:
+        class Server(ThreadingHTTPServer):
+            # Windows: forbid a second process hijacking the port
+            allow_reuse_address = sys.platform != "win32"
+
+            def server_bind(self):
+                if sys.platform == "win32":
+                    self.socket.setsockopt(socket.SOL_SOCKET,
+                                           socket.SO_EXCLUSIVEADDRUSE, 1)
+                super().server_bind()
+
+        Server(("0.0.0.0", port), Handler).serve_forever()
+    except KeyboardInterrupt:
+        stop.set()
+
+
+def main() -> None:
+    sys.stdout.reconfigure(errors="replace")
+    p = argparse.ArgumentParser(prog="getit", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("install", help="Create desktop shortcut / autostart entry")
+    a = sub.add_parser("add"); a.add_argument("urls", nargs="+")
+    a.add_argument("-q", "--quality", default="best",
+                   help="best, 2160p, 1440p, 1080p, 720p, 480p, audio, or a "
+                        "raw yt-dlp selector like '137+140'")
+    f = sub.add_parser("formats"); f.add_argument("url")
+    se = sub.add_parser("search"); se.add_argument("query", nargs="+")
+    s = sub.add_parser("serve"); s.add_argument("--port", type=int, default=None)
+    sub.add_parser("run"); sub.add_parser("list")
+    r = sub.add_parser("remove"); r.add_argument("id", type=int)
+    sub.add_parser("retry"); sub.add_parser("clear")
+    sub.add_parser("clear-history")
+    sd = sub.add_parser("setdir", help="Show or set the download folder")
+    sd.add_argument("path", nargs="?")
+    args = p.parse_args()
+
+    # double-clicked exe / bare 'getit.py' -> start the dashboard
+    if getattr(args, "cmd", None) is None:
+        args.cmd = "serve"
+        args.port = None
+
+    {"add": lambda: add(args.urls, args.quality), "run": run, "list": show,
+     "install": install,
+     "formats": lambda: formats(args.url),
+     "search": lambda: cli_search(" ".join(args.query)),
+     "remove": lambda: remove(args.id), "retry": retry, "clear": clear,
+     "clear-history": clear_history,
+     "serve": lambda: serve(args.port),
+     "setdir": lambda: print(f"Downloads: {set_download_dir(args.path)}"
+                            if args.path else
+                            f"Downloads: {download_dir()}")}[args.cmd]()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,9 @@
+.venv/
+bin/
+downloads/
+build/
+dist/
+*.spec
+__pycache__/
+queue.json
+config.json
