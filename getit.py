@@ -76,6 +76,46 @@ FFMPEG_DIR = ffmpeg_dir()
 
 YTDLP_BIN = ROOT / "bin" / ("yt-dlp.exe" if sys.platform == "win32" else "yt-dlp")
 YTDLP_VER_FILE = ROOT / "bin" / "yt-dlp.version"
+DENO_BIN = ROOT / "bin" / ("deno.exe" if sys.platform == "win32" else "deno")
+DENO_VER_FILE = ROOT / "bin" / "deno.version"
+DENO_RELEASE_API = "https://api.github.com/repos/denoland/deno/releases/latest"
+DENO_ASSETS = {
+    "win32": "deno-x86_64-pc-windows-msvc.zip",
+    "darwin": "deno-aarch64-apple-darwin.zip" if __import__("platform").machine() == "arm64"
+              else "deno-x86_64-apple-darwin.zip",
+    "linux": "deno-aarch64-unknown-linux-gnu.zip" if __import__("platform").machine()
+             in ("aarch64", "arm64") else "deno-x86_64-unknown-linux-gnu.zip",
+}
+
+
+def deno_update_once() -> None:
+    """Fetch latest deno runtime into ./bin (needed by yt-dlp's YouTube JS challenges)."""
+    import io
+    import urllib.request
+    import zipfile
+    if DENO_BIN.exists() and DENO_VER_FILE.exists():
+        return
+    try:
+        rel = json.loads(urllib.request.urlopen(urllib.request.Request(
+            DENO_RELEASE_API, headers={"User-Agent": "getit"}), timeout=10).read())
+        tag = rel["tag_name"]
+        asset = next(a["browser_download_url"] for a in rel["assets"]
+                     if a["name"] == DENO_ASSETS.get(sys.platform))
+        data = urllib.request.urlopen(urllib.request.Request(
+            asset, headers={"User-Agent": "getit"}), timeout=300).read()
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        name = next(n for n in zf.namelist() if n.rsplit("/", 1)[-1].startswith("deno"))
+        DENO_BIN.parent.mkdir(exist_ok=True)
+        tmp = DENO_BIN.with_suffix(".tmp")
+        tmp.write_bytes(zf.read(name))
+        tmp.chmod(0o755)
+        tmp.replace(DENO_BIN)
+        DENO_VER_FILE.write_text(tag)
+        print(f"[updater] deno {tag} installed", flush=True)
+    except Exception as e:
+        print(f"[updater] deno install failed: {e}", flush=True)
+
+
 YTDLP_RELEASE_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
 YTDLP_ASSETS = {"win32": "yt-dlp.exe", "darwin": "yt-dlp_macos", "linux": "yt-dlp"}
 UPDATED_VERSION = {"tag": None}  # shown in logs/UI
@@ -171,6 +211,7 @@ def ytdlp_update_once() -> None:
 def ytdlp_updater(stop: threading.Event) -> None:
     """Check for a newer yt-dlp every 6h."""
     while not stop.is_set():
+        deno_update_once()
         ytdlp_update_once()
         stop.wait(6 * 3600)
 
@@ -385,6 +426,7 @@ def download_binary(item: dict) -> bool:
            "-o", outtmpl,
            "--merge-output-format", "mkv",
            "--newline", "--no-warnings",
+           *([f"--js-runtimes", f"deno:{DENO_BIN}"] if DENO_BIN.exists() else []),
            "--progress-template",
            "download:PROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes)s",
            "--print", "FILEPATH %(after_move.filepath)s",
