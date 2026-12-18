@@ -448,6 +448,8 @@ def download_binary(item: dict) -> bool:
                 pass
         elif line.startswith("FILEPATH "):
             fpath = line[9:]
+        elif line.startswith("[Merger]") and '"' in line:
+            fpath = line.split('"')[1]
         elif line.startswith("TITLE "):
             title = line[6:]
         elif line.startswith("ERROR"):
