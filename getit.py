@@ -127,7 +127,9 @@ def app_update_once() -> bool:
         print(f"[updater] getit {tag} downloaded; restarting...", flush=True)
         return True
     except Exception as e:
-        print(f"[updater] app update check failed: {e}", flush=True)
+        msg = str(e)
+        if "404" not in msg:  # 404 = no releases published yet
+            print(f"[updater] app update check failed: {msg}", flush=True)
         return False
 
 
