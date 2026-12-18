@@ -509,18 +509,19 @@ def run() -> None:
 
 # ------------------------------ web dashboard ------------------------------
 
-LOGO_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 148" '
-            'role="img" aria-label="GETIT logo">'
-            '<path d="M100 30H20V110H100V72H62M204 30H124V110H204M124 70H180M228 30H308'
-            'M268 30V110M396 30H476M436 30V110" fill="none" stroke="#F3EFFF" '
+LOGO_SVG = ('<svg class="gt-logo" xmlns="http://www.w3.org/2000/svg" '
+            'viewBox="0 0 496 148" role="img" aria-label="GETIT logo">'
+            '<path class="l-stroke" d="M100 30H20V110H100V72H62M204 30H124V110H204'
+            'M124 70H180M228 30H308M268 30V110M396 30H476M436 30V110" fill="none" '
             'stroke-width="18" stroke-linecap="square"/>'
             '<g fill="none" stroke-linecap="square">'
-            '<path d="M352 30V100M328 80L352 104L376 80" stroke="#FF2BD6" '
+            '<path class="l-accent" d="M352 30V100M328 80L352 104L376 80" '
             'stroke-width="18"/>'
-            '<path d="M326 128H378" stroke="#00E5FF" stroke-width="8"/></g></svg>')
+            '<path class="l-bar" d="M326 128H378" stroke-width="8"/></g></svg>')
 
 FAVICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' "
-           "viewBox='0 0 496 148'%3E%3Cpath d='M100 30H20V110H100V72H62M204 30H124"
+           "viewBox='0 0 496 148'%3E%3Crect width='496' height='148' rx='24' "
+           "fill='%2307060B'/%3E%3Cpath d='M100 30H20V110H100V72H62M204 30H124"
            "V110H204M124 70H180M228 30H308M268 30V110M396 30H476M436 30V110' "
            "fill='none' stroke='%23F3EFFF' stroke-width='18' stroke-linecap='square'"
            "/%3E%3Cg fill='none' stroke-linecap='square'%3E%3Cpath d='M352 30V100"
@@ -557,6 +558,9 @@ margin-left:auto;margin-right:auto;padding:2rem 1rem;
 h1{font-family:var(--gt-font-display);font-size:1.1rem;font-weight:700;
 display:flex;align-items:center;gap:.9rem;letter-spacing:.05em}
 h1 svg{height:44px;width:auto}
+.gt-logo .l-stroke{stroke:var(--gt-text)}
+.gt-logo .l-accent{stroke:var(--gt-primary)}
+.gt-logo .l-bar{stroke:var(--gt-secondary)}
 .row{display:flex;gap:.6rem;align-items:center;margin:.45rem 0}
 .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 small{color:var(--gt-muted)}
@@ -619,6 +623,10 @@ document.documentElement.dataset.theme==='dark'?'light':'dark'">toggle</button><
 <button class="gt-btn gt-btn--sm" onclick="fetch('/api/clear-history',{method:'POST'}).then(poll)">Clear history</button></div>
 <div id="q"></div><small id="meta"></small> <small id="eng"></small>
 <script>
+const _f=window.fetch;
+window.fetch=(...a)=>_f(...a).catch(e=>{
+ document.getElementById('eng').textContent='server unreachable — restart getit.exe';
+ throw e;});
 async function setdir(){const d=document.getElementById('dir');
  await fetch('/api/config?download_dir='+encodeURIComponent(d.value),{method:'POST'});}
 fetch('/api/config').then(r=>r.json()).then(c=>{document.getElementById('dir').value=c.download_dir;
